@@ -1,0 +1,25 @@
+[package]
+name = "octoloader"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal 32-bit Win32/Wine dlls.txt chainloader for WoW 1.12.1"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
+all = { level = "deny", priority = -1 }
