@@ -7,6 +7,8 @@ const MEM_RESERVE: u32 = 0x0000_2000;
 const MEM_RELEASE: u32 = 0x0000_8000;
 const PAGE_READWRITE: u32 = 0x04;
 const INFINITE: u32 = 0xFFFF_FFFF;
+const LOAD_TIMEOUT_MS: u32 = 10_000;
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
 const MB_OK_ERROR: u32 = 0x0000_0010;
 
 #[repr(C)]
@@ -75,6 +77,12 @@ unsafe extern "system" {
     ) -> i32;
     fn GetModuleHandleA(lp_module_name: *const i8) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
+    fn LoadLibraryExA(
+        lp_lib_file_name: *const i8,
+        h_file: *mut c_void,
+        dw_flags: u32,
+    ) -> *mut c_void;
+    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     fn CreateRemoteThread(
         h_process: *mut c_void,
         lp_thread_attributes: *mut c_void,
@@ -85,6 +93,7 @@ unsafe extern "system" {
         lp_thread_id: *mut u32,
     ) -> *mut c_void;
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeThread(h_thread: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn ResumeThread(h_thread: *mut c_void) -> u32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
@@ -276,13 +285,85 @@ fn inject_all(h_process: *mut c_void, game_dir: &Path, dlls: &[String]) -> Resul
             return Err(format!("CreateRemoteThread failed for {dll}"));
         }
 
-        // SAFETY: h_thread is a valid thread handle; wait for LoadLibraryA to complete before freeing.
+        let mut remote_base: u32 = 0;
+        // SAFETY: h_thread is a valid thread handle; wait for LoadLibraryA and read remote HMODULE.
         unsafe {
-            WaitForSingleObject(h_thread, INFINITE);
+            WaitForSingleObject(h_thread, LOAD_TIMEOUT_MS);
+            GetExitCodeThread(h_thread, &mut remote_base);
             CloseHandle(h_thread);
             VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
         }
+        if remote_base == 0 || remote_base == 259 {
+            return Err(format!("DLL entry point returned an error for {dll}"));
+        }
+
+        call_exported_load(h_process, &c_dll, remote_base, dll)?;
     }
 
+    Ok(())
+}
+
+fn call_exported_load(
+    h_process: *mut c_void,
+    c_dll: &CString,
+    remote_base: u32,
+    dll_name: &str,
+) -> Result<(), String> {
+    let c_load = CString::new("Load").map_err(|_| "NUL error".to_string())?;
+    // SAFETY: DONT_RESOLVE_DLL_REFERENCES maps the PE without executing DllMain so we can read Load's RVA.
+    let local_mod = unsafe {
+        LoadLibraryExA(
+            c_dll.as_ptr(),
+            std::ptr::null_mut(),
+            DONT_RESOLVE_DLL_REFERENCES,
+        )
+    };
+    if local_mod.is_null() {
+        return Ok(());
+    }
+
+    // SAFETY: local_mod is a valid mapped module handle from LoadLibraryExA.
+    let local_load = unsafe { GetProcAddress(local_mod, c_load.as_ptr()) };
+    let rva = if local_load.is_null() {
+        None
+    } else {
+        Some((local_load as usize).saturating_sub(local_mod as usize))
+    };
+    // SAFETY: local_mod is freed immediately after reading the Load export RVA.
+    unsafe {
+        FreeLibrary(local_mod);
+    }
+
+    let Some(rva) = rva else {
+        return Ok(());
+    };
+    let remote_load = (remote_base as usize).saturating_add(rva) as *mut c_void;
+
+    // SAFETY: remote_load points to the exported `Load` function in the remote WoW.exe process.
+    let h_thread = unsafe {
+        CreateRemoteThread(
+            h_process,
+            std::ptr::null_mut(),
+            0,
+            remote_load,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h_thread.is_null() {
+        return Err(format!("CreateRemoteThread(Load) failed for {dll_name}"));
+    }
+
+    let mut load_result: u32 = 0;
+    // SAFETY: h_thread is a valid thread handle; wait for Load() to finish and check its return code.
+    unsafe {
+        WaitForSingleObject(h_thread, INFINITE);
+        GetExitCodeThread(h_thread, &mut load_result);
+        CloseHandle(h_thread);
+    }
+    if load_result != 0 {
+        return Err(format!("{dll_name} Load() returned error {load_result}"));
+    }
     Ok(())
 }
