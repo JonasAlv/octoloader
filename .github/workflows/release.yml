@@ -1,0 +1,59 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 32-bit linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-i686
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: i686-pc-windows-gnu
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (host)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (Win32)
+        run: cargo clippy --locked --target i686-pc-windows-gnu -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build octoloader.exe (Win32)
+        run: |
+          cargo build --locked --release --target i686-pc-windows-gnu
+          sha256sum target/i686-pc-windows-gnu/release/octoloader.exe > octoloader.exe.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/i686-pc-windows-gnu/release/octoloader.exe
+            octoloader.exe.sha256
+          generate_release_notes: true
