@@ -1,14 +1,16 @@
 use std::ffi::{CString, c_void};
 use std::path::Path;
 
+use crate::{build_command_line, pe};
+
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
 const MEM_RELEASE: u32 = 0x0000_8000;
 const PAGE_READWRITE: u32 = 0x04;
-const INFINITE: u32 = 0xFFFF_FFFF;
-const LOAD_TIMEOUT_MS: u32 = 10_000;
-const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const LOAD_TIMEOUT_MS: u32 = 30_000;
 const MB_OK_ERROR: u32 = 0x0000_0010;
 
 #[repr(C)]
@@ -77,12 +79,6 @@ unsafe extern "system" {
     ) -> i32;
     fn GetModuleHandleA(lp_module_name: *const i8) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
-    fn LoadLibraryExA(
-        lp_lib_file_name: *const i8,
-        h_file: *mut c_void,
-        dw_flags: u32,
-    ) -> *mut c_void;
-    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     fn CreateRemoteThread(
         h_process: *mut c_void,
         lp_thread_attributes: *mut c_void,
@@ -97,6 +93,7 @@ unsafe extern "system" {
     fn ResumeThread(h_thread: *mut c_void) -> u32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
 }
 
 #[link(name = "user32")]
@@ -107,6 +104,11 @@ unsafe extern "system" {
         lp_caption: *const i8,
         u_type: u32,
     ) -> i32;
+}
+
+fn last_error() -> u32 {
+    // SAFETY: GetLastError has no preconditions and reads the calling thread's error slot.
+    unsafe { GetLastError() }
 }
 
 pub fn show_error(title: &str, msg: &str) {
@@ -130,6 +132,7 @@ pub fn show_error(title: &str, msg: &str) {
 pub fn launch_and_inject(
     game_dir: &Path,
     target_exe: &Path,
+    extra_args: &[String],
     dlls: &[String],
 ) -> Result<(), String> {
     if !target_exe.is_file() {
@@ -143,6 +146,10 @@ pub fn launch_and_inject(
         .map_err(|_| "Target path contains NUL byte".to_string())?;
     let c_dir = CString::new(game_dir.to_string_lossy().as_bytes())
         .map_err(|_| "Game directory contains NUL byte".to_string())?;
+    let cmd_line = build_command_line(target_exe, extra_args);
+    let mut cmd_buf = CString::new(cmd_line.into_bytes())
+        .map_err(|_| "Command line contains NUL byte".to_string())?
+        .into_bytes_with_nul();
 
     // SAFETY: StartupInfoA and ProcessInformation are plain C structs initialized with valid sizes/zeroes.
     let mut si: StartupInfoA = unsafe { std::mem::zeroed() };
@@ -150,11 +157,11 @@ pub fn launch_and_inject(
     // SAFETY: ProcessInformation is zero-initialized before passing to CreateProcessA.
     let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
 
-    // SAFETY: c_exe and c_dir are valid NUL-terminated CStrings; si/pi are valid mutable pointers.
+    // SAFETY: c_exe, c_dir, and cmd_buf are valid NUL-terminated buffers; cmd_buf is writable as required by CreateProcessA.
     let created = unsafe {
         CreateProcessA(
             c_exe.as_ptr(),
-            std::ptr::null_mut(),
+            cmd_buf.as_mut_ptr().cast(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
@@ -167,8 +174,9 @@ pub fn launch_and_inject(
     };
     if created == 0 {
         return Err(format!(
-            "CreateProcessA failed for {}",
-            target_exe.display()
+            "CreateProcessA failed for {} (error {})",
+            target_exe.display(),
+            last_error()
         ));
     }
 
@@ -204,12 +212,18 @@ fn inject_all(h_process: *mut c_void, game_dir: &Path, dlls: &[String]) -> Resul
     let load_library_addr = unsafe {
         let h_mod = GetModuleHandleA(c_kernel32.as_ptr());
         if h_mod.is_null() {
-            return Err("GetModuleHandleA(kernel32.dll) failed".to_string());
+            return Err(format!(
+                "GetModuleHandleA(kernel32.dll) failed (error {})",
+                last_error()
+            ));
         }
         GetProcAddress(h_mod, c_load_lib.as_ptr())
     };
     if load_library_addr.is_null() {
-        return Err("GetProcAddress(LoadLibraryA) failed".to_string());
+        return Err(format!(
+            "GetProcAddress(LoadLibraryA) failed (error {})",
+            last_error()
+        ));
     }
 
     for dll in dlls {
@@ -243,7 +257,10 @@ fn inject_all(h_process: *mut c_void, game_dir: &Path, dlls: &[String]) -> Resul
             )
         };
         if remote_mem.is_null() {
-            return Err(format!("VirtualAllocEx failed for {dll}"));
+            return Err(format!(
+                "VirtualAllocEx failed for {dll} (error {})",
+                last_error()
+            ));
         }
 
         let mut written = 0usize;
@@ -258,11 +275,12 @@ fn inject_all(h_process: *mut c_void, game_dir: &Path, dlls: &[String]) -> Resul
             )
         };
         if ok == 0 || written != bytes.len() {
-            // SAFETY: remote_mem is valid in h_process.
+            let err = last_error();
+            // SAFETY: remote_mem is valid in h_process and no remote thread references it.
             unsafe {
                 VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
             }
-            return Err(format!("WriteProcessMemory failed for {dll}"));
+            return Err(format!("WriteProcessMemory failed for {dll} (error {err})"));
         }
 
         // SAFETY: load_library_addr (LoadLibraryA) and remote_mem match LPTHREAD_START_ROUTINE(LPVOID).
@@ -278,26 +296,45 @@ fn inject_all(h_process: *mut c_void, game_dir: &Path, dlls: &[String]) -> Resul
             )
         };
         if h_thread.is_null() {
-            // SAFETY: remote_mem is valid in h_process.
+            let err = last_error();
+            // SAFETY: remote_mem is valid in h_process and thread creation failed.
             unsafe {
                 VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
             }
-            return Err(format!("CreateRemoteThread failed for {dll}"));
+            return Err(format!("CreateRemoteThread failed for {dll} (error {err})"));
+        }
+
+        // SAFETY: h_thread is a valid thread handle; wait before reading exit code or freeing remote_mem.
+        let wait_rc = unsafe { WaitForSingleObject(h_thread, LOAD_TIMEOUT_MS) };
+        if wait_rc != WAIT_OBJECT_0 {
+            let err = if wait_rc == WAIT_TIMEOUT {
+                format!("LoadLibraryA timed out after {LOAD_TIMEOUT_MS}ms for {dll}")
+            } else {
+                format!(
+                    "WaitForSingleObject failed for {dll} (status {wait_rc}, error {})",
+                    last_error()
+                )
+            };
+            // SAFETY: Close the handle without freeing remote_mem while the remote thread may still read it.
+            unsafe {
+                CloseHandle(h_thread);
+            }
+            return Err(err);
         }
 
         let mut remote_base: u32 = 0;
-        // SAFETY: h_thread is a valid thread handle; wait for LoadLibraryA and read remote HMODULE.
-        unsafe {
-            WaitForSingleObject(h_thread, LOAD_TIMEOUT_MS);
-            GetExitCodeThread(h_thread, &mut remote_base);
+        // SAFETY: Thread exited (WAIT_OBJECT_0); safe to read HMODULE exit code and release remote_mem.
+        let got_exit = unsafe {
+            let rc = GetExitCodeThread(h_thread, &mut remote_base);
             CloseHandle(h_thread);
             VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
-        }
-        if remote_base == 0 || remote_base == 259 {
-            return Err(format!("DLL entry point returned an error for {dll}"));
+            rc
+        };
+        if got_exit == 0 || remote_base == 0 {
+            return Err(format!("LoadLibraryA failed for {dll}"));
         }
 
-        call_exported_load(h_process, &c_dll, remote_base, dll)?;
+        call_exported_load(h_process, &dll_path, remote_base, dll)?;
     }
 
     Ok(())
@@ -305,39 +342,17 @@ fn inject_all(h_process: *mut c_void, game_dir: &Path, dlls: &[String]) -> Resul
 
 fn call_exported_load(
     h_process: *mut c_void,
-    c_dll: &CString,
+    dll_path: &Path,
     remote_base: u32,
     dll_name: &str,
 ) -> Result<(), String> {
-    let c_load = CString::new("Load").map_err(|_| "NUL error".to_string())?;
-    // SAFETY: DONT_RESOLVE_DLL_REFERENCES maps the PE without executing DllMain so we can read Load's RVA.
-    let local_mod = unsafe {
-        LoadLibraryExA(
-            c_dll.as_ptr(),
-            std::ptr::null_mut(),
-            DONT_RESOLVE_DLL_REFERENCES,
-        )
-    };
-    if local_mod.is_null() {
-        return Ok(());
-    }
-
-    // SAFETY: local_mod is a valid mapped module handle from LoadLibraryExA.
-    let local_load = unsafe { GetProcAddress(local_mod, c_load.as_ptr()) };
-    let rva = if local_load.is_null() {
-        None
-    } else {
-        Some((local_load as usize).saturating_sub(local_mod as usize))
-    };
-    // SAFETY: local_mod is freed immediately after reading the Load export RVA.
-    unsafe {
-        FreeLibrary(local_mod);
-    }
-
-    let Some(rva) = rva else {
+    let Ok(bytes) = std::fs::read(dll_path) else {
         return Ok(());
     };
-    let remote_load = (remote_base as usize).saturating_add(rva) as *mut c_void;
+    let Some(rva) = pe::find_export_rva(&bytes, "Load") else {
+        return Ok(());
+    };
+    let remote_load = (remote_base as usize).saturating_add(rva as usize) as *mut c_void;
 
     // SAFETY: remote_load points to the exported `Load` function in the remote WoW.exe process.
     let h_thread = unsafe {
@@ -352,15 +367,42 @@ fn call_exported_load(
         )
     };
     if h_thread.is_null() {
-        return Err(format!("CreateRemoteThread(Load) failed for {dll_name}"));
+        return Err(format!(
+            "CreateRemoteThread(Load) failed for {dll_name} (error {})",
+            last_error()
+        ));
+    }
+
+    // SAFETY: h_thread is a valid thread handle; wait with a bounded timeout.
+    let wait_rc = unsafe { WaitForSingleObject(h_thread, LOAD_TIMEOUT_MS) };
+    if wait_rc != WAIT_OBJECT_0 {
+        let err = if wait_rc == WAIT_TIMEOUT {
+            format!("{dll_name} Load() timed out after {LOAD_TIMEOUT_MS}ms")
+        } else {
+            format!(
+                "WaitForSingleObject(Load) failed for {dll_name} (status {wait_rc}, error {})",
+                last_error()
+            )
+        };
+        // SAFETY: h_thread is a valid handle returned by CreateRemoteThread.
+        unsafe {
+            CloseHandle(h_thread);
+        }
+        return Err(err);
     }
 
     let mut load_result: u32 = 0;
-    // SAFETY: h_thread is a valid thread handle; wait for Load() to finish and check its return code.
-    unsafe {
-        WaitForSingleObject(h_thread, INFINITE);
-        GetExitCodeThread(h_thread, &mut load_result);
+    // SAFETY: Thread exited (WAIT_OBJECT_0); safe to read Load() return code and close handle.
+    let got_exit = unsafe {
+        let rc = GetExitCodeThread(h_thread, &mut load_result);
         CloseHandle(h_thread);
+        rc
+    };
+    if got_exit == 0 {
+        return Err(format!(
+            "GetExitCodeThread(Load) failed for {dll_name} (error {})",
+            last_error()
+        ));
     }
     if load_result != 0 {
         return Err(format!("{dll_name} Load() returned error {load_result}"));

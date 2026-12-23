@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod pe;
 #[cfg(windows)]
 mod win32;
 
@@ -49,15 +50,49 @@ pub fn resolve_target_exe(game_dir: &Path, arg: Option<&str>) -> PathBuf {
     }
 }
 
+pub fn split_target_and_args(game_dir: &Path, raw_args: &[String]) -> (PathBuf, Vec<String>) {
+    match raw_args.split_first() {
+        Some((first, rest)) if !first.starts_with('-') && !first.trim().is_empty() => {
+            (resolve_target_exe(game_dir, Some(first)), rest.to_vec())
+        }
+        _ => (resolve_target_exe(game_dir, None), raw_args.to_vec()),
+    }
+}
+
+fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+pub fn build_command_line(target_exe: &Path, extra_args: &[String]) -> String {
+    let mut cmd = quote_win32_arg(&target_exe.to_string_lossy());
+    for arg in extra_args {
+        cmd.push(' ');
+        cmd.push_str(&quote_win32_arg(arg));
+    }
+    cmd
+}
+
 fn main() -> ExitCode {
+    let game_dir = resolve_game_dir();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (target_exe, extra_args) = split_target_and_args(&game_dir, &raw_args);
+    let dlls = load_dll_list(&game_dir);
+
     #[cfg(windows)]
     {
-        let game_dir = resolve_game_dir();
-        let arg = std::env::args().nth(1);
-        let target_exe = resolve_target_exe(&game_dir, arg.as_deref());
-        let dlls = load_dll_list(&game_dir);
-
-        if let Err(err) = win32::launch_and_inject(&game_dir, &target_exe, &dlls) {
+        if let Err(err) = win32::launch_and_inject(&game_dir, &target_exe, &extra_args, &dlls) {
             win32::show_error("octoloader", &err);
             return ExitCode::FAILURE;
         }
@@ -66,9 +101,11 @@ fn main() -> ExitCode {
 
     #[cfg(not(windows))]
     {
-        let game_dir = resolve_game_dir();
-        let _ = resolve_target_exe(&game_dir, None);
-        let _ = load_dll_list(&game_dir);
+        let _ = (
+            build_command_line(&target_exe, &extra_args),
+            dlls,
+            pe::find_export_rva,
+        );
         ExitCode::SUCCESS
     }
 }
@@ -92,6 +129,30 @@ mod tests {
         assert_eq!(
             resolve_target_exe(dir, Some("Custom.exe")),
             dir.join("Custom.exe")
+        );
+    }
+
+    #[test]
+    fn split_target_and_args_preserves_flags() {
+        let dir = Path::new("games/octowow");
+        let args = vec!["-windowed".to_string(), "-opengl".to_string()];
+        let (exe, rest) = split_target_and_args(dir, &args);
+        assert_eq!(exe, dir.join("WoW.exe"));
+        assert_eq!(rest, args);
+
+        let args_with_exe = vec!["Custom.exe".to_string(), "-nosound".to_string()];
+        let (exe, rest) = split_target_and_args(dir, &args_with_exe);
+        assert_eq!(exe, dir.join("Custom.exe"));
+        assert_eq!(rest, vec!["-nosound".to_string()]);
+    }
+
+    #[test]
+    fn build_command_line_quotes_paths_with_spaces() {
+        let exe = Path::new("C:\\Program Files\\WoW\\WoW.exe");
+        let args = vec!["-windowed".to_string()];
+        assert_eq!(
+            build_command_line(exe, &args),
+            "\"C:\\Program Files\\WoW\\WoW.exe\" -windowed"
         );
     }
 }
