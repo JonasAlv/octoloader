@@ -33,21 +33,34 @@ pub fn load_dll_list(game_dir: &Path) -> Vec<String> {
     parse_dlls_txt(&raw)
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{stripped}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
 pub fn resolve_game_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
+        .map(strip_verbatim_prefix)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn resolve_target_exe(game_dir: &Path, arg: Option<&str>) -> PathBuf {
     let name = arg.filter(|s| !s.trim().is_empty()).unwrap_or("WoW.exe");
     let candidate = Path::new(name);
-    if candidate.is_absolute() {
+    let resolved = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         game_dir.join(candidate)
-    }
+    };
+    strip_verbatim_prefix(resolved)
 }
 
 pub fn split_target_and_args(game_dir: &Path, raw_args: &[String]) -> (PathBuf, Vec<String>) {
@@ -144,6 +157,22 @@ mod tests {
         let (exe, rest) = split_target_and_args(dir, &args_with_exe);
         assert_eq!(exe, dir.join("Custom.exe"));
         assert_eq!(rest, vec!["-nosound".to_string()]);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_removes_extended_path_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\Z:\home\me\Games\octowow")),
+            PathBuf::from(r"Z:\home\me\Games\octowow")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\wow")),
+            PathBuf::from(r"\\server\share\wow")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"Z:\home\me\Games\octowow")),
+            PathBuf::from(r"Z:\home\me\Games\octowow")
+        );
     }
 
     #[test]

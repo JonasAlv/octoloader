@@ -157,6 +157,8 @@ pub fn launch_and_inject(
     // SAFETY: ProcessInformation is zero-initialized before passing to CreateProcessA.
     let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
 
+    let creation_flags = if dlls.is_empty() { 0 } else { CREATE_SUSPENDED };
+
     // SAFETY: c_exe, c_dir, and cmd_buf are valid NUL-terminated buffers; cmd_buf is writable as required by CreateProcessA.
     let created = unsafe {
         CreateProcessA(
@@ -165,7 +167,7 @@ pub fn launch_and_inject(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
-            CREATE_SUSPENDED,
+            creation_flags,
             std::ptr::null_mut(),
             c_dir.as_ptr(),
             &mut si,
@@ -180,20 +182,26 @@ pub fn launch_and_inject(
         ));
     }
 
-    let inject_res = inject_all(pi.h_process, game_dir, dlls);
-    if let Err(err) = inject_res {
-        // SAFETY: pi.h_process and pi.h_thread are valid handles returned by CreateProcessA.
-        unsafe {
-            TerminateProcess(pi.h_process, 1);
-            CloseHandle(pi.h_thread);
-            CloseHandle(pi.h_process);
+    if !dlls.is_empty() {
+        let inject_res = inject_all(pi.h_process, game_dir, dlls);
+        if let Err(err) = inject_res {
+            // SAFETY: pi.h_process and pi.h_thread are valid handles returned by CreateProcessA.
+            unsafe {
+                TerminateProcess(pi.h_process, 1);
+                CloseHandle(pi.h_thread);
+                CloseHandle(pi.h_process);
+            }
+            return Err(err);
         }
-        return Err(err);
+
+        // SAFETY: pi.h_thread is a valid suspended thread handle; ResumeThread starts WoW's main thread.
+        unsafe {
+            ResumeThread(pi.h_thread);
+        }
     }
 
-    // SAFETY: pi.h_thread and pi.h_process are valid handles; ResumeThread starts WoW's main thread.
+    // SAFETY: pi.h_thread and pi.h_process are valid handles returned by CreateProcessA.
     unsafe {
-        ResumeThread(pi.h_thread);
         CloseHandle(pi.h_thread);
         CloseHandle(pi.h_process);
     }
