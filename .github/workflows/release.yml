@@ -44,16 +44,16 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
-      - name: Build octoloader.exe (Win32)
+      - name: Build vanillaloader.exe (Win32)
         run: |
           cargo build --locked --release --target i686-pc-windows-gnu
-          sha256sum target/i686-pc-windows-gnu/release/octoloader.exe > octoloader.exe.sha256
+          sha256sum target/i686-pc-windows-gnu/release/vanillaloader.exe > vanillaloader.exe.sha256
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/i686-pc-windows-gnu/release/octoloader.exe
-            octoloader.exe.sha256
+            target/i686-pc-windows-gnu/release/vanillaloader.exe
+            vanillaloader.exe.sha256
           generate_release_notes: true

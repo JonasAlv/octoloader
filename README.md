@@ -1,4 +1,4 @@
-# octoloader
+# vanillaloader
 
 A minimal, zero-dependency 32-bit Win32/Wine `dlls.txt` chainloader for World of Warcraft 1.12.1 (`WoW.exe`).
 
@@ -13,14 +13,14 @@ Built for Linux (`umu-run`, Steam Proton, `wine-cachyOS`, Wine) and Windows as a
 
 ## Usage
 
-1. Place `octoloader.exe` in your WoW 1.12.1 folder next to `WoW.exe`.
+1. Place `vanillaloader.exe` in your WoW 1.12.1 folder next to `WoW.exe`.
 2. Create or edit `dlls.txt` in the same folder:
    ```text
    # Enabled DLL mods (one per line)
    nampower.dll
    UnitXP_SP3.dll
    ```
-3. Run `octoloader.exe` (or `octoloader.exe CustomExe.exe` to target a different executable).
+3. Run `vanillaloader.exe` (or `vanillaloader.exe CustomExe.exe` to target a different executable).
 
 ## Building on Linux (CachyOS / Arch)
 
@@ -37,7 +37,7 @@ Build the 32-bit Windows binary:
 ./scripts/build-win32.sh
 ```
 
-Output: `target/i686-pc-windows-gnu/release/octoloader.exe`
+Output: `target/i686-pc-windows-gnu/release/vanillaloader.exe`
 
 ## Verification
 

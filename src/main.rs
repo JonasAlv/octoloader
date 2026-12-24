@@ -106,7 +106,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     {
         if let Err(err) = win32::launch_and_inject(&game_dir, &target_exe, &extra_args, &dlls) {
-            win32::show_error("octoloader", &err);
+            win32::show_error("vanillaloader", &err);
             return ExitCode::FAILURE;
         }
         ExitCode::SUCCESS

@@ -1,5 +1,5 @@
 [package]
-name = "octoloader"
+name = "vanillaloader"
 version = "0.1.0"
 edition = "2024"
 description = "Minimal 32-bit Win32/Wine dlls.txt chainloader for WoW 1.12.1"
